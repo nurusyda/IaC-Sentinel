@@ -467,17 +467,100 @@ async def exchange_for_github_token(refresh_token: str) -> str:
 
     return await _with_retry(_exchange)
 
+# -- Secret redaction ---------------------------------------------------------
+# A setting is treated as secret when its name contains one of these words...
+_SECRET_WORD = r'(?:password|passwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key)'
+
+# ...unless the name only describes a secret: secret_name, token_ttl, secretArn.
+# When unsure, leave a word out: hiding too much is safer than leaking.
+_HARMLESS_NAME = re.compile(
+    r'(?:^|_)(?:names?|arns?|ttl|length|age|reuse_prevention|required|enabled|version|type|'
+    r'policy|expiration|expiry|days|hours|minutes|seconds|duration|lifetime|validity|timeout|'
+    r'count|algorithm|description)$'
+    r'|^(?:http_tokens|max_tokens|secretsmanager|secrets_manager)$'
+)
+
+# Terraform expressions that point at a secret without containing it.
+_REFERENCE = re.compile(
+    r'(?:(?:var|local|module|each|self)\.[\w.\[\]"*-]+'
+    r'|(?:data\.)?[a-z][a-z0-9]*_[a-z0-9_]+\.[\w-]+(?:\[[^\]\s]*\])?\.[\w.\[\]"*-]+'
+    r'|data\.[\w.\[\]"*-]+'
+    r'|string|number|bool|any)'
+)
+_FUNCTIONS = (
+    r'(?:base64decode|base64encode|coalesce|file|format|join|jsondecode|jsonencode|lookup|'
+    r'nonsensitive|one|optional|replace|sensitive|templatefile|tostring|trimspace|try|yamldecode)'
+)
+_QUOTED = r'"(?:[^"\\\n]|\\.)*"' + r"|'[^'\n]*'"
+
+_SECRET_SETTING = re.compile(
+    r'(?<![\w-])(?=[\w-]*' + _SECRET_WORD + r')(?P<name>[\w-]+)'
+    r'(?P<sep>(?:\\?["\'])?[ \t]*(?P<op>=>?|:)(?!=)[ \t]*)'
+    r'(?P<value>'
+    r'\\"(?:[^"\\\n]|\\[^"\n])*\\"'               # \"x\" (JSON inside a string)
+    r'|"\$\{[^}\n]*\}"'                            # "${...}"
+    r'|' + _QUOTED +
+    r'|' + _FUNCTIONS + r'\([^\n]*'                # lookup(...)
+    r'|(?:\["[^"\n]*"\]|[^\s,"\'])+'               # unquoted
+    r')',
+    re.IGNORECASE,
+)
+_SECRET_VARIABLE = re.compile(
+    r'(?P<head>\bvariable\s+"(?P<name>[^"\n]*' + _SECRET_WORD + r'[^"\n]*)"\s*\{[^}]{0,2000}?\bdefault\s*=\s*)'
+    r'"(?:[^"\\\n]|\\.)+"',
+    re.IGNORECASE,
+)
+
+
+def _is_harmless_name(name: str) -> bool:
+    snake = re.sub(r'(?<=[a-z0-9])(?=[A-Z])', '_', name).replace('-', '_').lower()
+    return bool(_HARMLESS_NAME.search(snake))
+
+
+def _hide_secret_setting(match: re.Match) -> str:
+    name, sep, value = match['name'], match['sep'], match['value']
+    before = match.string[max(0, match.start() - 1):match.start()]
+    if _is_harmless_name(name) or (before == ':' and name.lower() == 'secret'):  # ...:secret:name in an ARN
+        return match[0]
+
+    if value.startswith('\\"'):
+        return f'{name}{sep}\\"[REDACTED]\\"'
+
+    if value[0] in '"\'':
+        quote, inner = value[0], value[1:-1]
+        if inner.lower() in ('', 'true', 'false', 'null'):
+            return match[0]
+        # "${var.x}" and '{{resolve:...}}' point elsewhere; "${var.x}abc" does not.
+        if re.fullmatch(r'\$\{[^}"]*\}|\{\{resolve:[^}]*\}\}', inner):
+            return match[0]
+        return f'{name}{sep}{quote}[REDACTED]{quote}'
+
+    bare = value.strip('[](){};')
+    if not bare or bare.lower() in ('true', 'false', 'null'):
+        return match[0]
+    if re.fullmatch(r'\$\{\w+\}|!(?:Ref|Sub|GetAtt|ImportValue|Join|Select|FindInMap|If)|[|>][+-]?|<<[-~]?\w+', value):
+        return match[0]
+    if match['op'].startswith('='):
+        if _REFERENCE.fullmatch(value.rstrip('})],;').lstrip('[')):
+            return match[0]
+        if re.match(_FUNCTIONS + r'\(', value):
+            # Keep the call, hide any text typed into it. ["key"] is only an index.
+            return name + sep + re.sub(r'(?<!\[)(?:' + _QUOTED + r')', '"[REDACTED]"', value)
+    rest = re.match(r'[^\s,"\']+(.*)', value, re.DOTALL)
+    return f'{name}{sep}[REDACTED]{rest[1] if rest else ""}'
+
+
 def redact_pii(text: str) -> str:
+    """Hide common secrets and personal data. Best effort: see README, Security Notes."""
     text = re.sub(r'\b\d{3}[-.\s]?\d{3}[-.\s]?\d{4}\b', '[REDACTED_PHONE]', text)
     text = re.sub(r'\b\d{3}-\d{2}-\d{4}\b', '[REDACTED_SSN]', text)
     text = re.sub(r'\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Z|a-z]{2,}\b', '[REDACTED_EMAIL]', text)
     text = re.sub(r'(?i)(secret.{0,20}["\s:=]+)[A-Za-z0-9/+=]{40}', r'\1[REDACTED_SECRET]', text)
     text = re.sub(r'\bAKIA[0-9A-Z]{16}\b', '[REDACTED_AWS_KEY_ID]', text)
-    text = re.sub(
-        r'(?i)(password|passwd|token|api_key|apikey|secret_key)\s*[:=]\s*[^\s,\n"\']{8,}',
-        r'\1=[REDACTED]', text,
+    text = _SECRET_SETTING.sub(_hide_secret_setting, text)
+    return _SECRET_VARIABLE.sub(
+        lambda m: m[0] if _is_harmless_name(m['name']) else m['head'] + '"[REDACTED]"', text
     )
-    return text
 
 async def fetch_iac_files(repo_owner: str, repo_name: str) -> str:
     try:

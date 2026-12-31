@@ -41,7 +41,7 @@ LangGraph ReAct Agent (Grok-3-mini orchestrator)
 - **Hybrid analysis** — Checkov catches rule-based misconfigurations in milliseconds. DeepSeek explains *why* each finding is dangerous and generates context-aware fixed files.
 - **Structured output** — findings parsed into `[High/Medium/Low]` severity cards with risk context and one-line fix guidance. High-severity issues come with complete corrected files, not just diffs.
 - **Live audit trail** — every Token Vault exchange, file fetch, and scan event is logged and visible in the UI.
-- **Production-hardened** — HMAC-signed job IDs, PII redaction on all LLM input/output, rate limiting, CSP/HSTS headers, async concurrency controls.
+- **Production-hardened** — HMAC-signed job IDs, common secrets and personal data hidden before repository text goes to the AI, rate limiting, CSP/HSTS headers, async concurrency controls.
 
 ---
 
@@ -176,7 +176,13 @@ IaC-Sentinel/
 ## Security Notes
 
 - GitHub tokens are never stored — fetched on demand, used once, discarded
-- All LLM input and output passes through a PII redactor (phone, SSN, email, AWS keys, API secrets)
+- Before repository text goes to the AI companies (xAI and DeepSeek), a redactor hides common secrets and personal data: phone numbers, US Social Security numbers, emails, AWS keys, and values of settings named like a password, token, secret or API key
+- **The redactor still misses some secrets.** Do not scan a repository that contains live credentials. Known examples:
+  - Passwords inside URLs: `postgres://admin:<password>@db/app`
+  - Multi-line values, such as a private key in a heredoc (`<<EOF`)
+  - Kubernetes pairs, where the name and the value are on separate lines: `- name: DB_PASSWORD` then `value: <password>`
+  - Short names it does not recognise: `db_pwd = "<password>"`
+  - A `variable` whose `default` comes after a nested block, such as `validation { ... }`
 - Job IDs are HMAC-signed and bound to the session that created them
 - Checkov runs in a sandboxed temp directory with path traversal prevention
 - Content Security Policy, HSTS, X-Frame-Options, and Referrer-Policy headers on all responses
